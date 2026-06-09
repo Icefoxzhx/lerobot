@@ -97,6 +97,13 @@ def preprocess_observation(observations: dict[str, np.ndarray]) -> dict[str, Ten
             agent_pos = agent_pos.unsqueeze(0)
         return_observations[OBS_STATE] = agent_pos
 
+    for extra_key in ("agent_pos_joint", "agent_pos_ee"):
+        if extra_key in observations:
+            val = torch.from_numpy(observations[extra_key]).float()
+            if val.dim() == 1:
+                val = val.unsqueeze(0)
+            return_observations[f"{OBS_STR}.{extra_key}"] = val
+
     if "robot_state" in observations:
         return_observations[f"{OBS_STR}.robot_state"] = _convert_nested_dict(observations["robot_state"])
 

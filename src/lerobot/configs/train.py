@@ -56,6 +56,8 @@ class TrainPipelineConfig(HubMixin):
     steps: int = 100_000
     eval_freq: int = 20_000
     log_freq: int = 200
+    val_freq: int = 0  # compute validation loss every N steps (0 = disabled)
+    val_max_samples: int = 5000  # total val samples; split uniformly across tasks (0 = all samples)
     tolerance_s: float = 1e-4
     save_checkpoint: bool = True
     # Checkpoint is saved every `save_freq` training iterations and after the last training step.

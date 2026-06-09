@@ -35,6 +35,7 @@ class DatasetConfig:
     use_imagenet_stats: bool = True
     video_backend: str = field(default_factory=get_safe_default_codec)
     streaming: bool = False
+    val_frac: float = 0.0  # fraction of episodes held out for validation (0 = disabled)
 
 
 @dataclass
@@ -56,6 +57,10 @@ class EvalConfig:
     batch_size: int = 50
     # `use_async_envs` specifies whether to use asynchronous environments (multiprocessing).
     use_async_envs: bool = False
+    # Whether to return episode data for online training
+    return_episode_data: bool = False
+    # Whether to enable data recording (saves observations, actions, info to disk)
+    recording: bool = True
 
     def __post_init__(self) -> None:
         if self.batch_size > self.n_episodes:

@@ -15,8 +15,11 @@
 # limitations under the License.
 import dataclasses
 import logging
+import shutil
+import subprocess
 import time
 from contextlib import nullcontext
+from pathlib import Path
 from pprint import pformat
 from typing import Any
 
@@ -27,7 +30,7 @@ from torch.optim import Optimizer
 
 from lerobot.configs import parser
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.datasets.factory import make_dataset
+from lerobot.datasets.factory import make_dataset, make_train_val_datasets
 from lerobot.datasets.sampler import EpisodeAwareSampler
 from lerobot.datasets.utils import cycle
 from lerobot.envs.factory import make_env, make_env_pre_post_processors
@@ -52,6 +55,35 @@ from lerobot.utils.utils import (
     has_method,
     init_logging,
 )
+
+_VAL_SLURM_SCRIPT = Path("/mnt/home/hongxin/gs-gym/scripts/robowits/val/val_slurm.sh")
+
+
+def _save_val_snapshot(output_dir, step, policy, cfg, preprocessor, postprocessor):
+    """Save weights-only snapshot for async val job. Returns snapshot dir path."""
+    snapshot_dir = output_dir / "val_snapshots" / f"{step:06d}"
+    pretrained_dir = snapshot_dir / "pretrained_model"
+    pretrained_dir.mkdir(parents=True, exist_ok=True)
+    policy.save_pretrained(pretrained_dir)
+    cfg.save_pretrained(pretrained_dir)
+    if preprocessor is not None:
+        preprocessor.save_pretrained(pretrained_dir)
+    if postprocessor is not None:
+        postprocessor.save_pretrained(pretrained_dir)
+    return snapshot_dir
+
+
+def _submit_val_job(snapshot_dir, step, wandb_run_id):
+    """Submit a non-blocking sbatch job for async validation."""
+    export = f"CHECKPOINT_DIR={snapshot_dir},VAL_STEP={step},WANDB_RUN_ID={wandb_run_id or ''}"
+    result = subprocess.run(
+        ["sbatch", f"--export={export}", str(_VAL_SLURM_SCRIPT)],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        logging.warning(f"Val sbatch failed: {result.stderr.strip()}")
+    else:
+        logging.info(f"Submitted val job: {result.stdout.strip()} (step={step})")
 
 
 def update_policy(
@@ -213,13 +245,13 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     # Dataset loading synchronization: main process downloads first to avoid race conditions
     if is_main_process:
         logging.info("Creating dataset")
-        dataset = make_dataset(cfg)
+        dataset, val_dataset = make_train_val_datasets(cfg)
 
     accelerator.wait_for_everyone()
 
     # Now all other processes can safely load the dataset
     if not is_main_process:
-        dataset = make_dataset(cfg)
+        dataset, val_dataset = make_train_val_datasets(cfg)
 
     # Create environment used for evaluating checkpoints during training on simulation data.
     # On real-world data, no need to create an environment as evaluations are done outside train.py,
@@ -280,6 +312,7 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     preprocessor, postprocessor = make_pre_post_processors(
         policy_cfg=cfg.policy,
         pretrained_path=cfg.policy.pretrained_path,
+        pretrained_revision=cfg.policy.pretrained_revision,
         **processor_kwargs,
         **postprocessor_kwargs,
     )
@@ -346,6 +379,10 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
             drop_n_last_frames=cfg.policy.drop_n_last_frames,
             shuffle=True,
         )
+        # When a train/val split filters episodes, hf_dataset is re-indexed 0..N-1 but
+        # EpisodeAwareSampler emits global frame indices. Remap to local positions.
+        if dataset._absolute_to_relative_idx is not None:
+            sampler.indices = [dataset._absolute_to_relative_idx[i] for i in sampler.indices]
     else:
         shuffle = True
         sampler = None
@@ -360,6 +397,9 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         drop_last=False,
         prefetch_factor=2 if cfg.num_workers > 0 else None,
     )
+
+    # Val dataset exists check — actual val runs as async Slurm jobs
+    val_dataloader = val_dataset  # used only as a non-None guard below
 
     # Prepare everything with accelerator
     accelerator.wait_for_everyone()
@@ -418,6 +458,12 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         is_log_step = cfg.log_freq > 0 and step % cfg.log_freq == 0 and is_main_process
         is_saving_step = step % cfg.save_freq == 0 or step == cfg.steps
         is_eval_step = cfg.eval_freq > 0 and step % cfg.eval_freq == 0
+        is_val_step = (
+            cfg.val_freq > 0
+            and val_dataloader is not None
+            and step % cfg.val_freq == 0
+            and is_main_process
+        )
 
         if is_log_step:
             logging.info(train_tracker)
@@ -457,6 +503,14 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
                     wandb_logger.log_policy(checkpoint_dir)
 
             accelerator.wait_for_everyone()
+
+        if cfg.val_freq > 0 and val_dataloader is not None and step % cfg.val_freq == 0 and is_main_process:
+            snapshot_dir = _save_val_snapshot(
+                cfg.output_dir, step, accelerator.unwrap_model(policy),
+                cfg, preprocessor, postprocessor,
+            )
+            _submit_val_job(snapshot_dir, step, cfg.wandb.run_id if wandb_logger else None)
+            # No accelerator.wait_for_everyone() — training continues on all ranks immediately
 
         if cfg.env and is_eval_step:
             if is_main_process:

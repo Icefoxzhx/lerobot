@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import importlib
+import re
 from typing import Any
 
 import gymnasium as gym
@@ -193,6 +194,124 @@ def make_env(
             gym_kwargs=cfg.gym_kwargs,
             env_cls=env_cls,
         )
+    elif "gs_gym" in cfg.type:
+        import gs_gym
+
+        if cfg.task is None:
+            raise ValueError("GS-Gym requires a task to be specified")
+
+        gym_kwargs = dict(cfg.gym_kwargs or {})
+        task_ids_filter = gym_kwargs.pop("task_ids", None)  # optional list[int]
+        headless = gym_kwargs.pop("headless", getattr(cfg, "headless", True))
+        gym_kwargs["show_viewer"] = not headless
+        task = cfg.task
+
+        # Named suites: predefined sets of robowits task IDs
+        NAMED_SUITES: dict[str, list[str]] = {
+            "robowits_10": ["01", "02", "03", "04", "06", "09", "13", "16", "17", "25"],
+        }
+        if task in NAMED_SUITES:
+            eval_json_dir = gym_kwargs.pop("eval_dataset_json", None)
+            all_tids = NAMED_SUITES[task]
+            selected_tids = [(i, tid) for i, tid in enumerate(all_tids) if task_ids_filter is None or i in task_ids_filter]
+            out = {}
+            for i, tid in selected_tids:
+                matches = [t for t in gs_gym.TASK_REGISTRY if f"/{tid}-" in t and "mutation" not in t]
+                if len(matches) != 1:
+                    raise ValueError(f"Could not uniquely resolve task ID '{tid}': {matches}")
+                t = matches[0]
+                task_kwargs = dict(gym_kwargs)
+                if eval_json_dir:
+                    task_kwargs["eval_dataset_json"] = f"{eval_json_dir}/{tid}.json"
+                out[i] = gs_gym.make(t, n_envs=n_envs, **task_kwargs)
+                print(f"Built vec env | suite={task} | task_id={i} | task={t}")
+            return {task: out}
+
+        # Suite mode: robowits_mutation_XX → all mutations for base task XX
+        mut_match = re.match(r"^robowits_mutation_(\d+)$", task)
+        if mut_match:
+            base_id = mut_match.group(1).zfill(2)
+            all_tasks = sorted(t for t in gs_gym.TASK_REGISTRY if re.search(rf"/{base_id}_\d+-v", t))
+            if not all_tasks:
+                raise ValueError(f"No mutation tasks found for base task '{base_id}'.")
+            # Excluded mutations per base task (comment out to re-enable)
+            EXCLUDED_MUTATIONS: dict[str, list[str]] = {
+                "02": [
+                    "02_03",  # has extra distractors
+                    "02_04",  # has water (SPH liquid)
+                    "02_05",  # has water (SPH liquid)
+                    "02_08",  # has water (SPH liquid)
+                    "02_09",  # has water (SPH liquid)
+                ],
+                "07": ["07_02"],  # no eval dataset
+                "14": ["14_05"],  # no eval dataset
+                "19": ["19_04"],  # no eval dataset
+                "21": ["21_01", "21_03"],  # no eval dataset
+                "24": ["24_05"],  # no eval dataset
+            }
+            excluded = EXCLUDED_MUTATIONS.get(base_id, [])
+            all_tasks = [t for t in all_tasks if not any(ex in t for ex in excluded)]
+            selected = [all_tasks[i] for i in task_ids_filter] if task_ids_filter is not None else all_tasks
+            suite_name = task
+            eval_json_dir = gym_kwargs.pop("eval_dataset_json", None)
+            out = {}
+            for i, t in enumerate(selected):
+                # t is e.g. "robowits/01_01-v0"; extract "01_01" as the JSON filename stem
+                mut_id = t.split("/")[1].rsplit("-v", 1)[0]
+                task_kwargs = dict(gym_kwargs)
+                if eval_json_dir:
+                    task_kwargs["eval_dataset_json"] = f"{eval_json_dir}/{mut_id}.json"
+                out[i] = gs_gym.make(t, n_envs=n_envs, **task_kwargs)
+                print(f"Built vec env | suite={suite_name} | task_id={i} | task={t}")
+            return {suite_name: out}
+
+        # Single-task mode: resolve short ID (e.g., "02" -> "robowits/02-retrieve-cube-v0")
+        if "/" not in task:
+            task_id = task.zfill(2)
+            matches = [t for t in gs_gym.TASK_REGISTRY if f"/{task_id}-" in t]
+            if len(matches) == 1:
+                task = matches[0]
+            elif len(matches) > 1:
+                raise ValueError(f"Ambiguous task ID '{task}'. Matches: {matches}")
+            else:
+                raise ValueError(f"Unknown task ID '{task}'. Use full task name or valid ID.")
+
+        vec_env = gs_gym.make(task, n_envs=n_envs, **gym_kwargs)
+        suite_name = task.split("/")[0] if "/" in task else "gs_gym"
+        return {suite_name: {0: vec_env}}
+
+    elif "benchgen" in cfg.type:
+        from gs_gym.envs.benchgen.env import BenchgenEvalEnv
+        from gs_gym.envs.benchgen.eval_dataset import BenchgenEvalDataset
+
+        gym_kwargs = dict(cfg.gym_kwargs or {})
+        ds_path = gym_kwargs.pop("dataset_path", "") or None
+        eval_dataset = BenchgenEvalDataset(
+            batch_dir=gym_kwargs.pop("batch_dir", ""),
+            dataset_path=ds_path,
+            robot_type=gym_kwargs.pop("robot_type", "marvin"),
+        )
+
+        episode_length = gym_kwargs.pop("episode_length", 300)
+        headless = gym_kwargs.pop("headless", True)
+        control_mode = gym_kwargs.pop("control_mode", "EE_ABS")
+        genesis_backend = gym_kwargs.pop("genesis_backend", "cuda")
+
+        def _make_benchgen_env():
+            return BenchgenEvalEnv(
+                eval_dataset=eval_dataset,
+                n_envs=1,
+                max_episode_steps=episode_length,
+                show_viewer=not headless,
+                control_mode=control_mode,
+                genesis_backend=genesis_backend,
+            )
+
+        vec_env = env_cls(
+            [_make_benchgen_env for _ in range(n_envs)],
+            autoreset_mode=gym.vector.AutoresetMode.SAME_STEP,
+        )
+        return {"benchgen": {0: vec_env}}
 
     if cfg.gym_id not in gym_registry:
         print(f"gym id '{cfg.gym_id}' not found, attempting to import '{cfg.package_name}'...")

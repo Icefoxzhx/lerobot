@@ -93,10 +93,21 @@ class DiffusionPolicy(PreTrainedPolicy):
     @torch.no_grad()
     def predict_action_chunk(self, batch: dict[str, Tensor], noise: Tensor | None = None) -> Tensor:
         """Predict a chunk of actions given environment observations."""
-        # stack n latest observations from the queue
-        batch = {k: torch.stack(list(self._queues[k]), dim=1) for k in batch if k in self._queues}
+        queues_populated = any(len(q) > 0 for q in self._queues.values())
+        if queues_populated:
+            # Online inference: stack n latest observations from the queue.
+            batch = {k: torch.stack(list(self._queues[k]), dim=1) for k in batch if k in self._queues}
+        else:
+            # Batch inference (e.g., val dataloader): prepare images directly.
+            batch = dict(batch)
+            if self.config.image_features:
+                for key in self.config.image_features:
+                    if batch[key].ndim == 4:
+                        batch[key] = batch[key].unsqueeze(1)
+                batch[OBS_IMAGES] = torch.stack(
+                    [batch[key] for key in self.config.image_features], dim=-4
+                )
         actions = self.diffusion.generate_actions(batch, noise=noise)
-
         return actions
 
     @torch.no_grad()
@@ -142,6 +153,10 @@ class DiffusionPolicy(PreTrainedPolicy):
         """Run the batch through the model and compute the loss for training or validation."""
         if self.config.image_features:
             batch = dict(batch)  # shallow copy so that adding a key doesn't modify the original
+            # decode_video_frames squeezes the temporal dim when n_obs_steps=1; restore it.
+            for key in self.config.image_features:
+                if batch[key].ndim == 4:
+                    batch[key] = batch[key].unsqueeze(1)
             batch[OBS_IMAGES] = torch.stack([batch[key] for key in self.config.image_features], dim=-4)
         loss = self.diffusion.compute_loss(batch)
         # no output_dict so returning None

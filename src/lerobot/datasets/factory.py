@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+import math
 from pprint import pformat
 
 import torch
@@ -131,3 +132,87 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | MultiLeRobotDatas
                 dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
 
     return dataset
+
+
+def make_train_val_datasets(
+    cfg: TrainPipelineConfig,
+) -> tuple[LeRobotDataset | MultiLeRobotDataset, LeRobotDataset | None]:
+    """Creates train and optional val datasets by splitting episodes based on val_frac.
+
+    The last ceil(n_episodes * val_frac) episodes are held out as validation.
+    If val_frac == 0.0, returns (full_dataset, None).
+
+    Args:
+        cfg: TrainPipelineConfig with dataset and policy configs.
+
+    Returns:
+        Tuple of (train_dataset, val_dataset). val_dataset is None if val_frac == 0.
+    """
+    full_dataset = make_dataset(cfg)
+
+    if cfg.dataset.val_frac == 0.0:
+        return full_dataset, None
+
+    # Determine episode list to split
+    base_episodes = full_dataset.episodes if full_dataset.episodes is not None else list(range(full_dataset.num_episodes))
+
+    # Stratified split: hold out val_frac from each task independently so val covers all tasks.
+    episode_tasks = full_dataset.meta.episodes["tasks"]
+    task_to_episodes: dict[str, list[int]] = {}
+    for ep_idx in base_episodes:
+        task_key = episode_tasks[ep_idx][0] if episode_tasks[ep_idx] else ""
+        task_to_episodes.setdefault(task_key, []).append(ep_idx)
+
+    train_episodes, val_episodes = [], []
+    for eps in task_to_episodes.values():
+        n_val_task = math.ceil(len(eps) * cfg.dataset.val_frac)
+        train_episodes.extend(eps[: len(eps) - n_val_task])
+        val_episodes.extend(eps[len(eps) - n_val_task :])
+
+    if not train_episodes:
+        raise ValueError(
+            f"val_frac={cfg.dataset.val_frac} results in 0 training episodes from {len(base_episodes)} total episodes."
+        )
+
+    logging.info(
+        f"Train/val split: {len(train_episodes)} train episodes, {len(val_episodes)} val episodes "
+        f"(val_frac={cfg.dataset.val_frac}, stratified over {len(task_to_episodes)} tasks)"
+    )
+
+    # Resolve delta timestamps from full dataset metadata
+    delta_timestamps = resolve_delta_timestamps(cfg.policy, full_dataset.meta)
+
+    # Build image transforms (train gets augmentation, val does not)
+    train_image_transforms = (
+        ImageTransforms(cfg.dataset.image_transforms) if cfg.dataset.image_transforms.enable else None
+    )
+
+    train_dataset = LeRobotDataset(
+        cfg.dataset.repo_id,
+        root=cfg.dataset.root,
+        episodes=train_episodes,
+        delta_timestamps=delta_timestamps,
+        image_transforms=train_image_transforms,
+        revision=cfg.dataset.revision,
+        video_backend=cfg.dataset.video_backend,
+        tolerance_s=cfg.tolerance_s,
+    )
+
+    val_dataset = LeRobotDataset(
+        cfg.dataset.repo_id,
+        root=cfg.dataset.root,
+        episodes=val_episodes,
+        delta_timestamps=delta_timestamps,
+        image_transforms=None,  # no augmentation for validation
+        revision=cfg.dataset.revision,
+        video_backend=cfg.dataset.video_backend,
+        tolerance_s=cfg.tolerance_s,
+    )
+
+    if cfg.dataset.use_imagenet_stats:
+        for ds in (train_dataset, val_dataset):
+            for key in ds.meta.camera_keys:
+                for stats_type, stats in IMAGENET_STATS.items():
+                    ds.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
+
+    return train_dataset, val_dataset
