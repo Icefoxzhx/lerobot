@@ -467,8 +467,9 @@ class GsGymEnv(EnvConfig):
     headless: bool = True
     fps: int = 30
     video: bool = False
-    control_mode: str = "EE_ABS"  # JOINT_ABS (16D), JOINT_DELTA (16D), EE_DELTA (14D), EE_ABS (14D)
-    observation_mode: str = "EE"  # EE (14D), JOINT (16D)
+    # JOINT_ABS (16D), JOINT_DELTA (16D), EE_DELTA (14D), EE_ABS (14D), EE_ABS_ROT6D (20D)
+    control_mode: str = "EE_ABS"
+    observation_mode: str = "EE"  # EE (14D), EE_ROT6D (20D), JOINT (16D)
     device: str = "cpu"
     eval_dataset_json: str | None = None
     task_ids: list[int] | None = None  # optional index filter for robowits_mutation_XX suite
@@ -493,8 +494,8 @@ class GsGymEnv(EnvConfig):
     )
 
     def __post_init__(self):
-        action_dim = 16 if self.control_mode in ("JOINT_ABS", "JOINT_DELTA") else 14
-        state_dim = 16 if self.observation_mode == "JOINT" else 14
+        action_dim = {"JOINT_ABS": 16, "JOINT_DELTA": 16, "EE_ABS_ROT6D": 20}.get(self.control_mode, 14)
+        state_dim = {"JOINT": 16, "EE_ROT6D": 20}.get(self.observation_mode, 14)
         self.features["observation.state"] = PolicyFeature(type=FeatureType.STATE, shape=(state_dim,))
         self.features["action"] = PolicyFeature(type=FeatureType.ACTION, shape=(action_dim,))
 
