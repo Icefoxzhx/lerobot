@@ -889,6 +889,15 @@ def eval_policy(
         # Skip episodes that already have results (enables re-running only missing/deleted episodes)
         if batch_ix in existing_episodes:
             continue
+        # Sync the env's ordered eval-dataset pointer to this batch. Envs that draw initial states
+        # from an ordered dataset (e.g. gs_gym RoboWits eval_dataset_json) advance their pointer only
+        # on reset; skipped/resumed batches would otherwise desync it and replay earlier entries as
+        # duplicates. No-op for envs without set_eval_dataset_idx. (Assumes num_envs entries are
+        # consecutive; our evals use batch_size=1.)
+        if isinstance(env, gym.vector.SyncVectorEnv):
+            for i in range(env.num_envs):
+                if hasattr(env.envs[i], "set_eval_dataset_idx"):
+                    env.envs[i].set_eval_dataset_idx(batch_ix * env.num_envs + i)
         # Cache frames for rendering videos. Each item will be (b, h, w, c), and the list indexes the rollout
         # step.
         if max_episodes_rendered > 0:
