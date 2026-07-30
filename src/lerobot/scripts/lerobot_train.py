@@ -15,6 +15,7 @@
 # limitations under the License.
 import dataclasses
 import logging
+import os
 import shutil
 import subprocess
 import time
@@ -56,7 +57,20 @@ from lerobot.utils.utils import (
     init_logging,
 )
 
-_VAL_SLURM_SCRIPT = Path("/mnt/home/hongxin/gs-gym/scripts/robowits/val/val_slurm.sh")
+def _find_val_slurm_script() -> Path:
+    """Locate val_slurm.sh without hardcoding an absolute checkout path.
+
+    ``VAL_SLURM_SCRIPT`` wins if set. Otherwise resolve relative to the gs-gym
+    checkout that contains this submodule -- this file lives at
+    ``<repo>/third_party/lerobot/src/lerobot/scripts/``.
+    """
+    override = os.environ.get("VAL_SLURM_SCRIPT")
+    if override:
+        return Path(override)
+    return Path(__file__).parents[5] / "scripts/robowits/val/val_slurm.sh"
+
+
+_VAL_SLURM_SCRIPT = _find_val_slurm_script()
 
 
 def _save_val_snapshot(output_dir, step, policy, cfg, preprocessor, postprocessor):
