@@ -470,7 +470,9 @@ class GsGymEnv(EnvConfig):
     # JOINT_ABS (16D), JOINT_DELTA (16D), EE_DELTA (14D), EE_ABS (14D), EE_ABS_ROT6D (20D)
     control_mode: str = "EE_ABS"
     observation_mode: str = "EE"  # EE (14D), EE_ROT6D (20D), JOINT (16D)
-    device: str = "cpu"
+    # "auto" defers to each task's preferred_genesis_backend (cpu for rigid scenes, cuda for
+    # SPH/MPM ones); set "cpu"/"cuda" to force one backend for every task.
+    device: str = "auto"
     eval_dataset_json: str | None = None
     task_ids: list[int] | None = None  # optional index filter for robowits_mutation_XX suite
     # TODO: add more features arguments
