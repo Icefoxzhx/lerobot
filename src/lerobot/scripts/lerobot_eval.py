@@ -125,6 +125,11 @@ class DataRecorder:
     _env_frame_count: list[int] = field(default_factory=list)
     _env_frame_data: list[list[dict]] = field(default_factory=list)
     _next_episode_idx: int = 0
+    # Episode ids assigned by the caller for the batch in flight, one per env slot. When set,
+    # these win over the internal counter so a recording is named by its eval episode index.
+    _batch_episode_ids: list[int] | None = None
+    # Episodes recorded by earlier runs into this same directory (resume).
+    _prior_episodes: list[dict] = field(default_factory=list)
     
     # Per-episode objs_info storage: episode_idx -> objs_info dict
     _episode_objs_info: dict = field(default_factory=dict)
@@ -144,18 +149,44 @@ class DataRecorder:
         self._env_frame_count = [0] * self.n_envs
         self._env_frame_data = [[] for _ in range(self.n_envs)]
 
-        # On resume: start episode index past any already-recorded episodes
-        # so new episodes don't overwrite existing videos/data.
+        # On resume: start past any already-recorded episode so new ones don't overwrite
+        # existing videos/data. Callers that pass explicit episode ids (see set_episode_ids)
+        # do not rely on this; it is the fallback for callers that don't.
+        #
+        # meta/episodes.json alone is not enough: it is only written once an episode finishes,
+        # and a run killed mid-episode (slurm timeout, preemption) leaves videos on disk that
+        # no metadata mentions. Resuming from the metadata alone would then restart numbering
+        # at 0 and silently overwrite them, so scan the recorded artefacts too.
         prior_episodes_path = self.meta_dir / "episodes.json"
         if prior_episodes_path.exists():
             try:
                 with open(prior_episodes_path) as f:
-                    prior_episodes = json.load(f)
-                if prior_episodes:
-                    self._next_episode_idx = max(ep["episode_index"] for ep in prior_episodes) + 1
+                    self._prior_episodes = json.load(f) or []
             except Exception:
-                pass
+                self._prior_episodes = []
+        highest = -1
+        if self._prior_episodes:
+            highest = max(ep["episode_index"] for ep in self._prior_episodes)
+        for recorded in list(self.videos_dir.glob("*/episode_*.mp4")) + list(
+            self.data_dir.glob("episode_*.parquet")
+        ):
+            try:
+                highest = max(highest, int(recorded.stem.rsplit("_", 1)[1]))
+            except (IndexError, ValueError):
+                continue
+        self._next_episode_idx = highest + 1
     
+    def set_episode_ids(self, episode_ids: list[int] | None):
+        """Name the next episode recorded in each env slot by its eval episode index.
+
+        Without this the recorder numbers episodes with an internal counter, which only matches
+        the eval's own episode index when every episode from 0 was recorded in this process. A
+        resumed eval skips the batches it already scored, so the counter drifts and video
+        episode_NNNNNN.mp4 stops meaning "episode NNNNNN" -- pairing anything against the scores
+        in eval_task_info.json then silently compares different episodes.
+        """
+        self._batch_episode_ids = list(episode_ids) if episode_ids is not None else None
+
     def __enter__(self):
         return self
     
@@ -235,8 +266,11 @@ class DataRecorder:
         
         # Start new episode if needed
         if self._env_episode_idx[env_idx] == -1:
-            self._env_episode_idx[env_idx] = self._next_episode_idx
-            self._next_episode_idx += 1
+            if self._batch_episode_ids is not None and env_idx < len(self._batch_episode_ids):
+                self._env_episode_idx[env_idx] = self._batch_episode_ids[env_idx]
+            else:
+                self._env_episode_idx[env_idx] = self._next_episode_idx
+            self._next_episode_idx = max(self._next_episode_idx, self._env_episode_idx[env_idx] + 1)
             self._env_frame_count[env_idx] = 0
             self._env_frame_data[env_idx] = []
         
@@ -376,9 +410,24 @@ class DataRecorder:
         self._env_frame_count[env_idx] = 0
         self._env_frame_data[env_idx] = []
 
-        # Write info.json incrementally so it's valid even if eval crashes mid-run
-        self._write_info_json(self._episodes_info)
-    
+        # Write metadata incrementally so it stays accurate even if eval is killed mid-run.
+        # episodes.json used to be written only by finalize(), so a killed run left videos on
+        # disk that no metadata mentioned -- and the next resume renumbered over them.
+        self._write_metadata()
+
+    def _all_episodes(self) -> list:
+        """Episodes recorded here across every run, newest entry winning per index."""
+        merged = {ep["episode_index"]: ep for ep in self._prior_episodes}
+        merged.update({ep["episode_index"]: ep for ep in self._episodes_info})
+        return [merged[k] for k in sorted(merged)]
+
+    def _write_metadata(self):
+        """Write meta/info.json and meta/episodes.json for every episode recorded so far."""
+        all_episodes = self._all_episodes()
+        self._write_info_json(all_episodes)
+        with open(self.meta_dir / "episodes.json", "w") as f:
+            json.dump(all_episodes, f, indent=2)
+
     def _write_info_json(self, all_episodes: list):
         """Write v3.0-compatible info.json for the episodes seen so far."""
         features = {}
@@ -500,21 +549,8 @@ class DataRecorder:
             for f in unmerged_prior:
                 f.unlink()
         
-        # Merge episodes metadata with any existing episodes from a prior run.
-        prior_episodes_path = self.meta_dir / "episodes.json"
-        if prior_episodes_path.exists():
-            try:
-                with open(prior_episodes_path) as f:
-                    prior_episodes = json.load(f)
-            except Exception:
-                prior_episodes = []
-        else:
-            prior_episodes = []
-        all_episodes = prior_episodes + self._episodes_info
-
-        self._write_info_json(all_episodes)
-        with open(prior_episodes_path, "w") as f:
-            json.dump(all_episodes, f, indent=2)
+        # Metadata already covers prior runs (loaded in __post_init__) plus this one.
+        self._write_metadata()
         
         # Write objs_info.json with final object states for each episode
         if self._episode_objs_info:
@@ -898,6 +934,11 @@ def eval_policy(
             for i in range(env.num_envs):
                 if hasattr(env.envs[i], "set_eval_dataset_idx"):
                     env.envs[i].set_eval_dataset_idx(batch_ix * env.num_envs + i)
+        # Name this batch's recordings after the episodes they actually are, so a resumed run
+        # (which skips already-scored batches above) keeps episode_NNNNNN.mp4 aligned with
+        # episode NNNNNN in eval_task_info.json instead of renumbering from wherever it restarts.
+        if data_recorder is not None:
+            data_recorder.set_episode_ids([batch_ix * env.num_envs + i for i in range(env.num_envs)])
         # Cache frames for rendering videos. Each item will be (b, h, w, c), and the list indexes the rollout
         # step.
         if max_episodes_rendered > 0:
